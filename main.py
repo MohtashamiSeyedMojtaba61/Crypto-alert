@@ -1,22 +1,20 @@
 
-
 import requests
-from datetime import datetime, timezone
+from datetime import datetime
 
-url = "https://api.abantether.com/v1/market/stats"
-
-print("TEST: Python is running")
-print("Time:", datetime.now(timezone.utc))
+url = "https://api.abantether.ir/api/v1/manager/otc/ticker"
 
 try:
-    response = requests.get(url, timeout=20)
+    r = requests.get(url, timeout=20)
+    r.raise_for_status()
+    data = r.json()
 
-    print("HTTP Status:", response.status_code)
-    print("Market Data:")
-    print(response.text[:5000])
+    print("زمان بررسی:", datetime.now())
 
-    response.raise_for_status()
+    text = str(data)
+    for coin in ["BTC", "ETH", "XRP", "LINK"]:
+        if coin in text:
+            print(coin, "در اطلاعات بازار پیدا شد")
 
-except Exception as error:
-    print("ERROR:", repr(error))
-    raise
+except Exception as e:
+    print("خطا:", e)
