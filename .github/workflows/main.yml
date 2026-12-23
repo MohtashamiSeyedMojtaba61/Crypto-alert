@@ -1,8 +1,8 @@
-name: Crypto Alert OLD
+
+name: Crypto Alert
 
 on:
   workflow_dispatch:
-  
 
 jobs:
   check:
@@ -14,5 +14,3 @@ jobs:
           python-version: "3.12"
       - run: pip install requests
       - run: python -u main.py
-  
-
