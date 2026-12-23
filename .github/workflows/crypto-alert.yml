@@ -12,4 +12,4 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests
-      - run: python main.py
+      - run: python -u main.py
