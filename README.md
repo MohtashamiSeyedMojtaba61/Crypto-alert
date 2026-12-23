@@ -1,13 +1,16 @@
-import time
 import requests
+from datetime import datetime, timezone
 
 URL = "https://api.abantether.com/v1/market/stats"
 
-while True:
-    try:
-        response = requests.get(URL, timeout=15)
-        print(response.status_code, response.text[:500])
-    except Exception as error:
-        print("Error:", error)
+try:
+    response = requests.get(URL, timeout=20)
+    response.raise_for_status()
+    data = response.json()
 
-    time.sleep(60)
+    print("زمان بررسی:", datetime.now(timezone.utc))
+    print("اطلاعات بازار:")
+    print(data)
+
+except Exception as error:
+    print("خطا در دریافت اطلاعات:", error)
