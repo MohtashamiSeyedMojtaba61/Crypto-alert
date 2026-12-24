@@ -7,6 +7,9 @@ on:
   schedule:
     - cron: "*/15 * * * *"
 
+permissions:
+  contents: read
+
 concurrency:
   group: crypto-alert
   cancel-in-progress: false
@@ -22,13 +25,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Restore market history
+      - name: Restore history
         uses: actions/cache@v4
         with:
           path: market_state.json
-          key: market-state-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            market-state-
+          key: market-${{ github.run_id }}
+          restore-keys: market-
 
       - run: pip install requests
 
