@@ -47,10 +47,11 @@ def change(now_price, before):
         return None
     return (now_price / before - 1) * 100
 
+
 def send_email(subject, body):
-    address = os.environ["GMAIL_ADDRESS"]
-    password = os.environ["GMAIL_APP_PASSWORD"].replace(" ", "")
-    recipient = os.environ["GMAIL_TO"]
+    address = os.environ["GMAIL_ADDRESS"].strip()
+    password = os.environ["GMAIL_APP_PASSWORD"].replace(" ", "").strip()
+    recipient = os.environ["GMAIL_TO"].strip()
 
     msg = MIMEMultipart()
     msg["From"] = address
@@ -58,8 +59,7 @@ def send_email(subject, body):
     msg["Subject"] = subject
     msg.attach(MIMEText(body, "plain", "utf-8"))
 
-    with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
-        server.starttls()
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
         server.login(address, password)
         server.send_message(msg)
 
