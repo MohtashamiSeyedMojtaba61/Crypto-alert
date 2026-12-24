@@ -1,4 +1,5 @@
 
+
 name: Crypto Alert
 
 on:
@@ -6,13 +7,34 @@ on:
   schedule:
     - cron: "*/15 * * * *"
 
+concurrency:
+  group: crypto-alert
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Restore market history
+        uses: actions/cache@v4
+        with:
+          path: market_state.json
+          key: market-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            market-state-
+
       - run: pip install requests
-      - run: python -u main.py
+
+      - name: Run market scanner
+        run: python -u main.py
+        env:
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_TO: ${{ secrets.GMAIL_TO }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
