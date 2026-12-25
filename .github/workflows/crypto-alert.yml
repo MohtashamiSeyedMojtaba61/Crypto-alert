@@ -35,6 +35,45 @@ jobs:
       - run: pip install requests
 
       - name: Run market scanner
+        
+      - name: Gmail connection diagnostic
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import smtplib
+          import ssl
+
+          context = ssl.create_default_context()
+
+          print("=== GMAIL CONNECTION TEST ===")
+
+          try:
+              with smtplib.SMTP_SSL(
+                  "smtp.gmail.com", 465,
+                  timeout=20, context=context
+              ) as s:
+                  print("465 TLS CONNECTED")
+                  print("465 EHLO:", s.ehlo())
+          except Exception as e:
+              print("465 FAILED:", repr(e))
+
+          try:
+              with smtplib.SMTP(
+                  "smtp.gmail.com", 587,
+                  timeout=20
+              ) as s:
+                  print("587 TCP CONNECTED")
+                  print("587 GREETING:", s.getreply())
+                  s.ehlo()
+                  s.starttls(context=context)
+                  print("587 TLS CONNECTED")
+                  print("587 EHLO:", s.ehlo())
+          except Exception as e:
+              print("587 FAILED:", repr(e))
+
+          print("=== TEST FINISHED ===")
+          PY
+
         run: python -u main.py
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
