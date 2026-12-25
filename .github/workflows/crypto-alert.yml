@@ -1,5 +1,4 @@
 
-
 name: Crypto Alert
 
 on:
@@ -34,8 +33,6 @@ jobs:
 
       - run: pip install requests
 
-      - name: Run market scanner
-        
       - name: Gmail connection diagnostic
         continue-on-error: true
         run: |
@@ -74,11 +71,13 @@ jobs:
           print("=== TEST FINISHED ===")
           PY
 
+      - name: Run market scanner
         run: python -u main.py
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_TO: ${{ secrets.GMAIL_TO }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+
       - name: Save history
         if: always()
         uses: actions/cache/save@v4
