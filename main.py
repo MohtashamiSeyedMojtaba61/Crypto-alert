@@ -2,386 +2,256 @@
 import os
 import json
 import time
-import ssl
-import smtplib
 import requests
-
-from datetime import datetime, timezone
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-
+from datetime import datetime, timezone, timedelta
 
 API_URL = "https://api.abantether.ir/api/v1/manager/otc/ticker"
 STATE_FILE = "market_state.json"
 
+EMAIL_URL = os.environ.get("EMAIL_WEBHOOK_URL", "").strip()
+EMAIL_TOKEN = os.environ.get("EMAIL_WEBHOOK_TOKEN", "").strip()
+EMAIL_TO = os.environ.get("ALERT_EMAIL_TO", "").strip()
+
+STABLES = {"USDT", "USDC", "DAI", "USDE", "FDUSD", "TUSD"}
 MAJORS = {"BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE"}
 MY_COINS = {"XRP", "GIGA", "MTL", "ALGO"}
-STABLES = {"USDT", "USDC", "DAI", "USDE", "FDUSD", "TUSD"}
 
 MAX_EMAILS_PER_DAY = 3
 COOLDOWN_HOURS = 6
+MAX_ALERTS = 12
 
+def now():
+    return datetime.now(timezone.utc)
+
+def timestamp():
+    return now().timestamp()
 
 def load_state():
-    default = {
-        "history": [],
-        "sent": {},
-        "daily": {},
-        "test_email_sent": False
-    }
-
-    if not os.path.exists(STATE_FILE):
-        return default
-
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            saved = json.load(f)
-
-        for key, value in default.items():
-            saved.setdefault(key, value)
-
-        return saved
-
-    except Exception as e:
-        print("State load warning:", str(e), flush=True)
-        return default
-
+            return json.load(f)
+    except Exception:
+        return {"history": {}, "sent": {}, "daily": {}}
 
 def save_state(state):
-    temp = STATE_FILE + ".tmp"
-
-    with open(temp, "w", encoding="utf-8") as f:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False)
 
-    os.replace(temp, STATE_FILE)
-    print("STATE SAVED", flush=True)
+def number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
+def get_markets():
+    response = requests.get(API_URL, timeout=30)
+    response.raise_for_status()
+    payload = response.json()
 
-def send_email(subject, body):
-    address = os.environ["GMAIL_ADDRESS"].strip()
-    password = os.environ["GMAIL_APP_PASSWORD"].replace(" ", "").strip()
-    recipient = os.environ["GMAIL_TO"].strip()
+    markets = payload.get("data", {}).get("markets", [])
+    if not isinstance(markets, list) or not markets:
+        raise RuntimeError("AbanTether returned no markets")
 
-    msg = MIMEMultipart()
-    msg["From"] = address
-    msg["To"] = recipient
-    msg["Subject"] = subject
-    msg.attach(MIMEText(body, "plain", "utf-8"))
+    return markets
 
-    context = ssl.create_default_context()
-    errors = []
+def market_price(item):
+    buy = number(item.get("buy_price"))
+    sell = number(item.get("sell_price"))
 
-    # Method 1: STARTTLS port 587
-    for attempt in range(2):
-        try:
-            print(f"Gmail port 587 attempt {attempt + 1}", flush=True)
+    if buy > 0 and sell > 0:
+        return (buy + sell) / 2
 
-            with smtplib.SMTP(
-                "smtp.gmail.com", 587, timeout=30
-            ) as server:
-                server.ehlo()
-                server.starttls(context=context)
-                server.ehlo()
-                server.login(address, password)
-                server.send_message(msg)
+    return buy or sell
 
-            print("EMAIL SENT via port 587", flush=True)
-            return True
-
-        except Exception as e:
-            error = f"Port 587: {type(e).__name__}: {e}"
-            errors.append(error)
-            print(error, flush=True)
-            time.sleep(3)
-
-    # Method 2: SSL port 465
-    for attempt in range(2):
-        try:
-            print(f"Gmail port 465 attempt {attempt + 1}", flush=True)
-
-            with smtplib.SMTP_SSL(
-                "smtp.gmail.com",
-                465,
-                timeout=30,
-                context=context
-            ) as server:
-                server.login(address, password)
-                server.send_message(msg)
-
-            print("EMAIL SENT via port 465", flush=True)
-            return True
-
-        except Exception as e:
-            error = f"Port 465: {type(e).__name__}: {e}"
-            errors.append(error)
-            print(error, flush=True)
-            time.sleep(3)
-
-    raise RuntimeError(
-        "GMAIL SEND FAILED:\n" + "\n".join(errors)
-    )
-
-
-def old_price(history, symbol, hours, tolerance_minutes):
-    target = time.time() - hours * 3600
+def historical_change(records, current, hours, tolerance):
+    target = timestamp() - hours * 3600
 
     candidates = [
-        item for item in history
-        if item.get("ts", 0) <= target
-        and symbol in item.get("prices", {})
-        and target - item["ts"] <= tolerance_minutes * 60
+        record for record in records
+        if abs(record["time"] - target) <= tolerance * 60
+        and record["price"] > 0
     ]
 
     if not candidates:
         return None
 
-    latest = max(candidates, key=lambda x: x["ts"])
-    return latest["prices"][symbol]
+    old = min(candidates, key=lambda x: abs(x["time"] - target))
+    return (current / old["price"] - 1) * 100
 
+def send_email(subject, body):
+    if not EMAIL_URL or not EMAIL_TOKEN or not EMAIL_TO:
+        raise RuntimeError("Missing email HTTPS configuration")
 
-def change(now_price, before):
-    if before is None or before <= 0:
-        return None
+    payload = {
+        "token": EMAIL_TOKEN,
+        "to": EMAIL_TO,
+        "subject": subject,
+        "body": body
+    }
 
-    return (now_price / before - 1) * 100
+    last_error = None
 
+    for attempt in range(1, 4):
+        try:
+            response = requests.post(
+                EMAIL_URL,
+                json=payload,
+                timeout=30
+            )
+            response.raise_for_status()
+
+            result = response.json()
+            if not result.get("ok"):
+                raise RuntimeError(str(result))
+
+            print("EMAIL SENT SUCCESSFULLY")
+            return
+
+        except Exception as error:
+            last_error = error
+            print(f"HTTPS email attempt {attempt} failed: {error}")
+            time.sleep(3)
+
+    raise RuntimeError(f"EMAIL FAILED: {last_error}")
 
 def main():
-    print("=" * 40, flush=True)
-    print("CRYPTO ALERT ROBOT STARTED", flush=True)
+    print("=" * 40)
+    print("CRYPTO ALERT ROBOT STARTED")
+    print("Connecting to AbanTether...")
 
     state = load_state()
-    history = state.get("history", [])
-    email_error = None
+    current_time = timestamp()
+    today = now().strftime("%Y-%m-%d")
 
-    print("Connecting to AbanTether...", flush=True)
+    if state.get("daily", {}).get("date") != today:
+        state["daily"] = {"date": today, "count": 0}
 
-    response = requests.get(API_URL, timeout=30)
-    response.raise_for_status()
+    markets = get_markets()
+    print("Markets checked:", len(markets))
 
-    payload = response.json()
-    markets = payload.get("data", {}).get("markets", {})
+    history = state.setdefault("history", {})
+    sent = state.setdefault("sent", {})
 
-    if not markets:
-        raise RuntimeError("AbanTether returned empty market data")
+    alerts = []
 
-    prices = {}
-
-    for market_id, item in markets.items():
-        try:
-            symbol = str(
-                item.get("symbol", market_id)
-            ).upper()
-
-            buy = float(item["buy_price"])
-            sell = float(item["sell_price"])
-
-            if buy > 0 and sell > 0:
-                prices[symbol] = (buy + sell) / 2
-
-        except (ValueError, TypeError, KeyError):
+    for item in markets:
+        symbol = str(item.get("symbol", "")).upper().strip()
+        if not symbol:
             continue
 
-    if not prices:
-        raise RuntimeError("No valid market prices found")
+        base = symbol.split("_")[0].split("-")[0].split("/")[0]
 
-    now = time.time()
+        if base in STABLES:
+            continue
 
-    now_text = datetime.now(timezone.utc).strftime(
-        "%Y-%m-%d %H:%M UTC"
-    )
+        price = market_price(item)
+        if price <= 0:
+            continue
 
-    print("Time:", now_text, flush=True)
-    print("Markets checked:", len(prices), flush=True)
-    print("History records:", len(history), flush=True)
+        records = history.setdefault(base, [])
 
-    # First successful run: send a test email
-    if not state.get("test_email_sent", False):
-        try:
-            send_email(
-                "Crypto Alert - Email Test",
-                "ربات پایش بازار آبان‌تتر اجرا شده است.\n"
-                "اتصال به بازار برقرار است.\n"
-                "این ایمیل برای آزمایش ارسال است."
+        change_1h = historical_change(records, price, 1, 25)
+        change_4h = historical_change(records, price, 4, 45)
+        change_24h = historical_change(records, price, 24, 90)
+
+        is_priority = base in MAJORS or base in MY_COINS
+
+        signal = False
+
+        if is_priority:
+            if ((change_1h is not None and change_1h >= 1.5)
+                or (change_4h is not None and change_4h >= 3)):
+                signal = True
+        else:
+            if (change_4h is not None and change_24h is not None
+                and change_4h >= 3 and change_24h >= 5):
+                signal = True
+
+        last_sent = sent.get(base, 0)
+        cooldown_ok = current_time - last_sent >= COOLDOWN_HOURS * 3600
+
+        if signal and cooldown_ok:
+            score = max(
+                change_1h or 0,
+                change_4h or 0,
+                change_24h or 0
             )
 
-            state["test_email_sent"] = True
-            print("TEST EMAIL SENT", flush=True)
+            alerts.append({
+                "symbol": base,
+                "price": price,
+                "h1": change_1h,
+                "h4": change_4h,
+                "h24": change_24h,
+                "score": score
+            })
 
-        except Exception as e:
-            email_error = str(e)
-            print("TEST EMAIL FAILED:", email_error, flush=True)
-
-    candidates = []
-
-    for symbol, price in prices.items():
-
-        if symbol in STABLES:
-            continue
-
-        p1 = old_price(history, symbol, 1, 25)
-        p4 = old_price(history, symbol, 4, 45)
-        p24 = old_price(history, symbol, 24, 90)
-
-        c1 = change(price, p1)
-        c4 = change(price, p4)
-        c24 = change(price, p24)
-
-        is_priority = (
-            symbol in MAJORS or symbol in MY_COINS
-        )
-
-        priority_signal = (
-            is_priority and (
-                (c1 is not None and c1 >= 1.5)
-                or
-                (c4 is not None and c4 >= 3.0)
-            )
-        )
-
-        growth_signal = (
-            not is_priority
-            and c4 is not None
-            and c24 is not None
-            and c4 >= 3.0
-            and c24 >= 5.0
-        )
-
-        if not (priority_signal or growth_signal):
-            continue
-
-        last_sent = state.get("sent", {}).get(symbol, 0)
-
-        if now - last_sent < COOLDOWN_HOURS * 3600:
-            continue
-
-        candidates.append({
-            "symbol": symbol,
-            "price": price,
-            "c1": c1,
-            "c4": c4,
-            "c24": c24,
-            "group": (
-                "اصلی / دارایی قبلی"
-                if is_priority else "رشد قدرتمند"
-            )
+        records.append({
+            "time": current_time,
+            "price": price
         })
 
-    candidates.sort(
-        key=lambda x: (
-            x["c4"] if x["c4"] is not None else -999,
-            x["c24"] if x["c24"] is not None else -999
-        ),
-        reverse=True
+        records[:] = [
+            r for r in records
+            if current_time - r["time"] <= 25 * 3600
+        ][-110:]
+
+    alerts.sort(key=lambda x: x["score"], reverse=True)
+    alerts = alerts[:MAX_ALERTS]
+
+    print("Potential alerts:", len(alerts))
+
+    # Save market history before attempting email.
+    save_state(state)
+    print("STATE SAVED")
+
+    if not alerts:
+        print("No email needed")
+        return
+
+    if state["daily"]["count"] >= MAX_EMAILS_PER_DAY:
+        print("Daily email limit reached")
+        return
+
+    lines = [
+        "CRYPTO MARKET ALERT",
+        "AbanTether market scanner",
+        "UTC: " + now().strftime("%Y-%m-%d %H:%M"),
+        "",
+        "Detected opportunities:",
+        ""
+    ]
+
+    for a in alerts:
+        lines.append(f"COIN: {a['symbol']}")
+        lines.append(f"Price: {a['price']:.8g}")
+
+        for label, key in [
+            ("1H", "h1"),
+            ("4H", "h4"),
+            ("24H", "h24")
+        ]:
+            value = a[key]
+            if value is not None:
+                lines.append(f"{label}: {value:+.2f}%")
+
+        lines.append("----------------------")
+
+    body = "\n".join(lines)
+
+    send_email(
+        f"Crypto Alert - {len(alerts)} opportunities",
+        body
     )
 
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for a in alerts:
+        sent[a["symbol"]] = current_time
 
-    daily = state.get("daily", {})
-
-    if daily.get("date") != today:
-        daily = {"date": today, "count": 0}
-
-    sent_count = daily.get("count", 0)
-
-    print("Potential alerts:", len(candidates), flush=True)
-    print("Emails sent today:", sent_count, flush=True)
-
-    # Send market report
-    if candidates and sent_count < MAX_EMAILS_PER_DAY:
-
-        selected = candidates[:12]
-
-        lines = [
-            "گزارش فرصت‌های بازار آبان‌تتر",
-            now_text,
-            "",
-            "این موارد فرصت احتمالی هستند، نه سیگنال قطعی خرید.",
-            ""
-        ]
-
-        for coin in selected:
-            lines.append(
-                f"نماد: {coin['symbol']} | گروه: {coin['group']}"
-            )
-
-            lines.append(
-                f"قیمت میانی: {coin['price']:.10g}"
-            )
-
-            for label, key in [
-                ("تغییر ۱ ساعته", "c1"),
-                ("تغییر ۴ ساعته", "c4"),
-                ("تغییر ۲۴ ساعته", "c24")
-            ]:
-                value = coin[key]
-
-                if value is not None:
-                    lines.append(
-                        f"{label}: {value:+.2f}%"
-                    )
-                else:
-                    lines.append(
-                        f"{label}: داده کافی نیست"
-                    )
-
-            lines.append("")
-
-        lines.append(
-            "قبل از معامله، نقدشوندگی، نمودار و حد ضرر را بررسی کنید."
-        )
-
-        if email_error is None:
-            try:
-                send_email(
-                    f"Crypto Alert - {len(selected)} فرصت احتمالی",
-                    "\n".join(lines)
-                )
-
-                for coin in selected:
-                    state.setdefault("sent", {})[
-                        coin["symbol"]
-                    ] = now
-
-                daily["count"] = sent_count + 1
-
-                print("ALERT EMAIL SENT", flush=True)
-
-            except Exception as e:
-                email_error = str(e)
-                print("ALERT EMAIL FAILED:", email_error, flush=True)
-
-        else:
-            print(
-                "Market email skipped because test email failed",
-                flush=True
-            )
-
-    else:
-        print("No email needed", flush=True)
-
-    state["daily"] = daily
-
-    # Save market history
-    history.append({
-        "ts": now,
-        "prices": prices
-    })
-
-    state["history"] = history[-120:]
-
-    # Save even if Gmail fails
+    state["daily"]["count"] += 1
     save_state(state)
 
-    if email_error:
-        raise RuntimeError(
-            "Market scan succeeded, but Gmail failed:\n"
-            + email_error
-        )
-
-    print("ROBOT FINISHED SUCCESSFULLY", flush=True)
-    print("=" * 40, flush=True)
-
+    print("Emails sent today:", state["daily"]["count"])
+    print("ROBOT FINISHED SUCCESSFULLY")
 
 if __name__ == "__main__":
     main()
