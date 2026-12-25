@@ -2,11 +2,14 @@
 import os
 import json
 import time
+import ssl
 import smtplib
 import requests
+
 from datetime import datetime, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+
 
 API_URL = "https://api.abantether.ir/api/v1/manager/otc/ticker"
 STATE_FILE = "market_state.json"
@@ -20,26 +23,38 @@ COOLDOWN_HOURS = 6
 
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError):
-            print("WARNING: State file could not be read")
-
-    return {
+    default = {
         "history": [],
         "sent": {},
         "daily": {},
         "test_email_sent": False
     }
 
+    if not os.path.exists(STATE_FILE):
+        return default
+
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+
+        for key, value in default.items():
+            saved.setdefault(key, value)
+
+        return saved
+
+    except Exception as e:
+        print("State load warning:", str(e), flush=True)
+        return default
+
 
 def save_state(state):
     temp = STATE_FILE + ".tmp"
-    with open(temp, "w") as f:
-        json.dump(state, f)
+
+    with open(temp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+
     os.replace(temp, STATE_FILE)
+    print("STATE SAVED", flush=True)
 
 
 def send_email(subject, body):
@@ -53,9 +68,58 @@ def send_email(subject, body):
     msg["Subject"] = subject
     msg.attach(MIMEText(body, "plain", "utf-8"))
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
-        server.login(address, password)
-        server.send_message(msg)
+    context = ssl.create_default_context()
+    errors = []
+
+    # Method 1: STARTTLS port 587
+    for attempt in range(2):
+        try:
+            print(f"Gmail port 587 attempt {attempt + 1}", flush=True)
+
+            with smtplib.SMTP(
+                "smtp.gmail.com", 587, timeout=30
+            ) as server:
+                server.ehlo()
+                server.starttls(context=context)
+                server.ehlo()
+                server.login(address, password)
+                server.send_message(msg)
+
+            print("EMAIL SENT via port 587", flush=True)
+            return True
+
+        except Exception as e:
+            error = f"Port 587: {type(e).__name__}: {e}"
+            errors.append(error)
+            print(error, flush=True)
+            time.sleep(3)
+
+    # Method 2: SSL port 465
+    for attempt in range(2):
+        try:
+            print(f"Gmail port 465 attempt {attempt + 1}", flush=True)
+
+            with smtplib.SMTP_SSL(
+                "smtp.gmail.com",
+                465,
+                timeout=30,
+                context=context
+            ) as server:
+                server.login(address, password)
+                server.send_message(msg)
+
+            print("EMAIL SENT via port 465", flush=True)
+            return True
+
+        except Exception as e:
+            error = f"Port 465: {type(e).__name__}: {e}"
+            errors.append(error)
+            print(error, flush=True)
+            time.sleep(3)
+
+    raise RuntimeError(
+        "GMAIL SEND FAILED:\n" + "\n".join(errors)
+    )
 
 
 def old_price(history, symbol, hours, tolerance_minutes):
@@ -63,45 +127,52 @@ def old_price(history, symbol, hours, tolerance_minutes):
 
     candidates = [
         item for item in history
-        if item["ts"] <= target
-        and symbol in item["prices"]
+        if item.get("ts", 0) <= target
+        and symbol in item.get("prices", {})
         and target - item["ts"] <= tolerance_minutes * 60
     ]
 
     if not candidates:
         return None
 
-    return max(candidates, key=lambda x: x["ts"])["prices"][symbol]
+    latest = max(candidates, key=lambda x: x["ts"])
+    return latest["prices"][symbol]
 
 
 def change(now_price, before):
     if before is None or before <= 0:
         return None
+
     return (now_price / before - 1) * 100
 
 
 def main():
-    print("ROBOT STARTED", flush=True)
+    print("=" * 40, flush=True)
+    print("CRYPTO ALERT ROBOT STARTED", flush=True)
 
     state = load_state()
+    history = state.get("history", [])
+    email_error = None
 
-    # Connect to AbanTether
     print("Connecting to AbanTether...", flush=True)
 
-    response = requests.get(API_URL, timeout=25)
+    response = requests.get(API_URL, timeout=30)
     response.raise_for_status()
 
     payload = response.json()
     markets = payload.get("data", {}).get("markets", {})
 
     if not markets:
-        raise RuntimeError("Market data is empty")
+        raise RuntimeError("AbanTether returned empty market data")
 
     prices = {}
 
     for market_id, item in markets.items():
         try:
-            symbol = str(item.get("symbol", market_id)).upper()
+            symbol = str(
+                item.get("symbol", market_id)
+            ).upper()
+
             buy = float(item["buy_price"])
             sell = float(item["sell_price"])
 
@@ -112,30 +183,34 @@ def main():
             continue
 
     if not prices:
-        raise RuntimeError("No valid prices found")
+        raise RuntimeError("No valid market prices found")
 
     now = time.time()
+
     now_text = datetime.now(timezone.utc).strftime(
         "%Y-%m-%d %H:%M UTC"
     )
-
-    history = state.get("history", [])
 
     print("Time:", now_text, flush=True)
     print("Markets checked:", len(prices), flush=True)
     print("History records:", len(history), flush=True)
 
-    # Send one test email on the first successful run
+    # First successful run: send a test email
     if not state.get("test_email_sent", False):
-        send_email(
-            "Crypto Alert - Email Test",
-            "ربات پایش بازار آبان‌تتر با موفقیت اجرا شده است.\n"
-            "اتصال به بازار برقرار است.\n"
-            "این ایمیل برای آزمایش مسیر ارسال است."
-        )
+        try:
+            send_email(
+                "Crypto Alert - Email Test",
+                "ربات پایش بازار آبان‌تتر اجرا شده است.\n"
+                "اتصال به بازار برقرار است.\n"
+                "این ایمیل برای آزمایش ارسال است."
+            )
 
-        state["test_email_sent"] = True
-        print("TEST EMAIL SENT", flush=True)
+            state["test_email_sent"] = True
+            print("TEST EMAIL SENT", flush=True)
+
+        except Exception as e:
+            email_error = str(e)
+            print("TEST EMAIL FAILED:", email_error, flush=True)
 
     candidates = []
 
@@ -152,12 +227,15 @@ def main():
         c4 = change(price, p4)
         c24 = change(price, p24)
 
-        is_priority = symbol in MAJORS or symbol in MY_COINS
+        is_priority = (
+            symbol in MAJORS or symbol in MY_COINS
+        )
 
         priority_signal = (
             is_priority and (
                 (c1 is not None and c1 >= 1.5)
-                or (c4 is not None and c4 >= 3.0)
+                or
+                (c4 is not None and c4 >= 3.0)
             )
         )
 
@@ -198,6 +276,7 @@ def main():
     )
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
     daily = state.get("daily", {})
 
     if daily.get("date") != today:
@@ -206,8 +285,9 @@ def main():
     sent_count = daily.get("count", 0)
 
     print("Potential alerts:", len(candidates), flush=True)
-    print("Emails already sent today:", sent_count, flush=True)
+    print("Emails sent today:", sent_count, flush=True)
 
+    # Send market report
     if candidates and sent_count < MAX_EMAILS_PER_DAY:
 
         selected = candidates[:12]
@@ -224,6 +304,7 @@ def main():
             lines.append(
                 f"نماد: {coin['symbol']} | گروه: {coin['group']}"
             )
+
             lines.append(
                 f"قیمت میانی: {coin['price']:.10g}"
             )
@@ -235,46 +316,71 @@ def main():
             ]:
                 value = coin[key]
 
-                lines.append(
-                    f"{label}: {value:+.2f}%"
-                    if value is not None
-                    else f"{label}: داده کافی نیست"
-                )
+                if value is not None:
+                    lines.append(
+                        f"{label}: {value:+.2f}%"
+                    )
+                else:
+                    lines.append(
+                        f"{label}: داده کافی نیست"
+                    )
 
             lines.append("")
 
         lines.append(
-            "قبل از معامله، حجم، نقدشوندگی، نمودار و حد ضرر را بررسی کنید."
+            "قبل از معامله، نقدشوندگی، نمودار و حد ضرر را بررسی کنید."
         )
 
-        send_email(
-            f"Crypto Alert - {len(selected)} فرصت احتمالی",
-            "\n".join(lines)
-        )
+        if email_error is None:
+            try:
+                send_email(
+                    f"Crypto Alert - {len(selected)} فرصت احتمالی",
+                    "\n".join(lines)
+                )
 
-        for coin in selected:
-            state.setdefault("sent", {})[coin["symbol"]] = now
+                for coin in selected:
+                    state.setdefault("sent", {})[
+                        coin["symbol"]
+                    ] = now
 
-        daily["count"] = sent_count + 1
-        print("ALERT EMAIL SENT", flush=True)
+                daily["count"] = sent_count + 1
+
+                print("ALERT EMAIL SENT", flush=True)
+
+            except Exception as e:
+                email_error = str(e)
+                print("ALERT EMAIL FAILED:", email_error, flush=True)
+
+        else:
+            print(
+                "Market email skipped because test email failed",
+                flush=True
+            )
 
     else:
         print("No email needed", flush=True)
 
     state["daily"] = daily
 
-    # Save the latest prices for future comparisons
+    # Save market history
     history.append({
         "ts": now,
         "prices": prices
     })
 
-    state["history"] = history[-100:]
+    state["history"] = history[-120:]
 
+    # Save even if Gmail fails
     save_state(state)
 
-    print("STATE SAVED", flush=True)
+    if email_error:
+        raise RuntimeError(
+            "Market scan succeeded, but Gmail failed:\n"
+            + email_error
+        )
+
     print("ROBOT FINISHED SUCCESSFULLY", flush=True)
+    print("=" * 40, flush=True)
 
 
 if __name__ == "__main__":
