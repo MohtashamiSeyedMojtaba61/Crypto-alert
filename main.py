@@ -65,6 +65,8 @@ def send_email(subject, body):
         server.send_message(msg)
 
 def main():
+        print("ROBOT STARTED", flush=True)
+    print("Connecting to AbanTether...", flush=True)
     response = requests.get(API_URL, timeout=25)
     response.raise_for_status()
     payload = response.json()
